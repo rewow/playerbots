@@ -6,6 +6,7 @@
 #include "SystemConfig.h"
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <set>
 
 class Player;
@@ -143,7 +144,8 @@ public:
     std::list<uint32> randomBotQuestIds;
     std::list<uint32> immuneSpellIds;
     std::list<std::pair<uint32, uint32>> freeAltBots;
-    std::atomic<std::shared_ptr<const std::set<uint32>>> freeAltBotGuids = std::make_shared<const std::set<uint32>>();
+    std::shared_ptr<const std::set<uint32>> freeAltBotGuids = std::make_shared<const std::set<uint32>>();
+    std::mutex freeAltBotGuidsLock;
     std::list<std::string> toggleAlwaysOnlineAccounts;
     std::list<std::string> toggleAlwaysOnlineChars;
     bool enableRandomTeleports;
@@ -369,6 +371,11 @@ public:
     std::vector<std::vector<std::string>> loginCriteria;
     std::vector<std::string> startupRunTests;
     bool startupRunTestsPending = false;
+
+    uint32 autoTestIntervalMin = 0;
+    uint32 autoTestSmokePerTick = 3;
+    std::string autoTestSample;
+    std::vector<std::string> autoTestSmokeTests;
 
     bool jumpInBg;
     bool jumpWithPlayer;

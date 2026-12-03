@@ -485,15 +485,17 @@ void RandomPlayerbotMgr::LogLiveMapPositions()
         ForEachPlayerbot([&](Player* bot) { AppendLiveMapRow(buffer, seen, bot, timestamp, now); });
 
     for (auto i : GetPlayers())
+    {
         AppendLiveMapRow(buffer, seen, i.second, timestamp, now);
+        if (i.second && i.second->GetPlayerbotMgr())
+            i.second->GetPlayerbotMgr()->ForEachPlayerbot([&](Player* bot) { AppendLiveMapRow(buffer, seen, bot, timestamp, now); });
+    }
 
     sPlayerbotAIConfig.logRaw("bot_positions.csv", buffer);
 }
 
 void RandomPlayerbotMgr::LogPlayerLocation()
 {
-    LogLiveMapPositions();
-
     botCount = 0;
     activeBots = 0;
     if (sPlayerbotAIConfig.randomBotAutologin)
@@ -766,12 +768,129 @@ void RandomPlayerbotMgr::LogPlayerLocation()
     }
 }
 
+#ifdef GenerateBotTests
+void RandomPlayerbotMgr::AutoTestTick()
+{
+    const uint32 interval = sPlayerbotAIConfig.autoTestIntervalMin * 60;
+    if (!interval)
+        return;
+
+    const std::vector<std::string>& smoke = sPlayerbotAIConfig.autoTestSmokeTests;
+    const std::string& sample = sPlayerbotAIConfig.autoTestSample;
+    if (smoke.empty() && sample.empty())
+        return;
+
+    const time_t now = time(nullptr);
+    if (!AutoTestTimer)
+    {
+        AutoTestTimer = now;
+        return;
+    }
+
+    if (now - AutoTestTimer < interval)
+        return;
+
+    AutoTestTimer = now;
+
+    const uint32 unfinished = GetUnfinishedTestCount();
+    if (unfinished)
+    {
+        sLog.outString("[AutoTest] tick skipped (%u test(s) pending or running)", unfinished);
+        return;
+    }
+
+    std::vector<std::string> retry;
+    retry.swap(AutoTestRetry);
+
+    for (const auto& done : TakeTestResultsSince(AutoTestResultsSeen))
+    {
+        if (std::find(smoke.begin(), smoke.end(), done.testName) == smoke.end())
+            continue;
+
+        if (done.result == "PASS")
+        {
+            AutoTestRetried.erase(std::remove(AutoTestRetried.begin(), AutoTestRetried.end(), done.testName), AutoTestRetried.end());
+            continue;
+        }
+
+        if (std::find(AutoTestRetried.begin(), AutoTestRetried.end(), done.testName) != AutoTestRetried.end())
+            continue;
+
+        AutoTestRetried.push_back(done.testName);
+        retry.push_back(done.testName);
+    }
+
+    std::vector<std::string> planned;
+    std::ostringstream names;
+    auto plan = [&](const std::string& testName)
+    {
+        if (std::find(planned.begin(), planned.end(), testName) != planned.end())
+            return;
+
+        if (!TestRegistry::HasTest(testName))
+        {
+            sLog.outError("[AutoTest] '%s' is not a registered test: skipped", testName.c_str());
+            return;
+        }
+
+        planned.push_back(testName);
+        if (planned.size() > 1)
+            names << ", ";
+        names << testName;
+    };
+
+    for (const std::string& testName : retry)
+        plan(testName);
+
+    const uint32 smokePerTick = sPlayerbotAIConfig.autoTestSmokePerTick;
+    uint32 smokePicked = 0;
+    for (size_t visited = 0; visited < smoke.size() && smokePicked < smokePerTick; ++visited)
+    {
+        const std::string& testName = smoke[AutoTestSmokeCursor % smoke.size()];
+        ++AutoTestSmokeCursor;
+
+        const size_t before = planned.size();
+        plan(testName);
+        if (planned.size() > before)
+            ++smokePicked;
+    }
+
+    for (const std::string& testName : planned)
+    {
+        std::list<std::string> messages = HandlePlayerbotCommand("runtest " + testName, nullptr, SEC_PLAYER);
+        for (const std::string& message : messages)
+            if (message.find("Queued ") != 0)
+                sLog.outError("[AutoTest] %s: %s", testName.c_str(), message.c_str());
+    }
+
+    if (!sample.empty())
+    {
+        std::list<std::string> messages = HandlePlayerbotCommand("runtest " + sample, nullptr, SEC_PLAYER);
+        for (const std::string& message : messages)
+            if (message.find("Queued ") != 0)
+                sLog.outError("[AutoTest] sample '%s': %s", sample.c_str(), message.c_str());
+    }
+
+    std::ostringstream tick;
+    tick << "[AutoTest] tick: queued " << planned.size() << " test(s)";
+    if (!planned.empty())
+        tick << ": " << names.str();
+    if (!sample.empty())
+        tick << " + sample '" << sample << "'";
+
+    sLog.outString("%s", tick.str().c_str());
+}
+#endif
+
 void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
 {
 #ifdef MEMORY_MONITOR
     sMemoryMonitor.LogCount(sConfig.GetStringDefault("LogsDir") + "/" + "memory.csv");
     sMemoryMonitor.SampleDiagnostics();
 #endif
+
+    if (sPlayerbotAIConfig.enabled)
+        LogLiveMapPositions();
 
     if (!sPlayerbotAIConfig.randomBotAutologin || !sPlayerbotAIConfig.enabled)
         return;
@@ -791,6 +910,8 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
                 sLog.outString("[Config RunTest] %s", message.c_str());
         }
     }
+
+    AutoTestTick();
 #endif
 
     if (!playersLevel)
@@ -3152,33 +3273,8 @@ void RandomPlayerbotMgr::RandomTeleport(Player* bot)
         return;
 
     auto pmo = sPerformanceMonitor.start(PERF_MON_RNDBOT, "RandomTeleport");
-    std::vector<WorldLocation> locs;
 
-    std::list<Unit*> targets;
-    float range = sPlayerbotAIConfig.randomBotTeleportDistance;
-    MaNGOS::AnyUnitInObjectRangeCheck u_check(bot, range);
-    MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(targets, u_check);
-    Cell::VisitAllObjects(bot, searcher, range);
-
-    if (!targets.empty())
-    {
-        for (std::list<Unit *>::iterator i = targets.begin(); i != targets.end(); ++i)
-        {
-            Unit* unit = *i;
-            bot->SetPosition(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ(), 0);
-            FleeManager manager(bot, sPlayerbotAIConfig.sightDistance, 0, true);
-            float rx, ry, rz;
-            if (manager.CalculateDestination(&rx, &ry, &rz))
-            {
-                WorldLocation loc(bot->GetMapId(), rx, ry, rz);
-                locs.push_back(loc);
-            }
-        }
-    }
-    else
-    {
-        RandomTeleportForLevel(bot, true);
-    }
+    RandomTeleportForLevel(bot, true);
 
     pmo.reset();
 
